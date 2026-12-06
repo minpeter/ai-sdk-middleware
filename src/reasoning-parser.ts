@@ -42,6 +42,10 @@ export function getPotentialStartIndex(
   return null;
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * Extract an XML-tagged reasoning section from the generated text and exposes it
  * as a `reasoning` property on the result.
@@ -62,6 +66,10 @@ export function extractReasoningMiddleware({
   separator?: string;
   startWithReasoning?: boolean;
 }): LanguageModelV4Middleware {
+  if (openingTag.length === 0 || closingTag.length === 0) {
+    throw new Error("Reasoning tags must not be empty");
+  }
+
   return {
     specificationVersion: "v4",
     wrapGenerate: async ({ doGenerate }) => {
@@ -75,7 +83,10 @@ export function extractReasoningMiddleware({
         }
 
         const text = startWithReasoning ? openingTag + part.text : part.text;
-        const regexp = new RegExp(`${openingTag}(.*?)${closingTag}`, "gs");
+        const regexp = new RegExp(
+          `${escapeRegExp(openingTag)}(.*?)${escapeRegExp(closingTag)}`,
+          "gs"
+        );
         const matches = Array.from(text.matchAll(regexp));
 
         if (!matches.length) {
@@ -121,15 +132,145 @@ export function extractReasoningMiddleware({
       interface ExtractionState {
         afterSwitch: boolean;
         buffer: string;
-        idCounter: number;
         isFirstReasoning: boolean;
         isFirstText: boolean;
         isReasoning: boolean;
+        pendingBufferSeq?: number;
+        reasoningId?: string;
         textId: string;
       }
 
       const reasoningExtractions: Record<string, ExtractionState> = {};
-      let delayedTextStart: LanguageModelV4StreamPart | undefined;
+      const delayedTextStarts = new Map<
+        string,
+        { chunk: LanguageModelV4StreamPart; seq: number }
+      >();
+      let reasoningIdCounter = 0;
+      let eventSeq = 0;
+
+      function getReasoningId(activeExtraction: ExtractionState): string {
+        activeExtraction.reasoningId ??= `reasoning-${reasoningIdCounter++}`;
+        return activeExtraction.reasoningId;
+      }
+
+      function publish(
+        activeExtraction: ExtractionState,
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
+        text: string
+      ) {
+        if (text.length === 0) {
+          return;
+        }
+
+        const prefix =
+          activeExtraction.afterSwitch &&
+          (activeExtraction.isReasoning
+            ? !activeExtraction.isFirstReasoning
+            : !activeExtraction.isFirstText)
+            ? separator
+            : "";
+
+        if (
+          activeExtraction.isReasoning &&
+          (activeExtraction.afterSwitch || activeExtraction.isFirstReasoning)
+        ) {
+          controller.enqueue({
+            type: "reasoning-start",
+            id: getReasoningId(activeExtraction),
+          });
+        }
+
+        if (activeExtraction.isReasoning) {
+          controller.enqueue({
+            type: "reasoning-delta",
+            delta: prefix + text,
+            id: getReasoningId(activeExtraction),
+          });
+        } else {
+          const delayedTextStart = delayedTextStarts.get(
+            activeExtraction.textId
+          );
+          if (delayedTextStart) {
+            controller.enqueue(delayedTextStart.chunk);
+            delayedTextStarts.delete(activeExtraction.textId);
+          }
+          controller.enqueue({
+            type: "text-delta",
+            delta: prefix + text,
+            id: activeExtraction.textId,
+          });
+        }
+
+        activeExtraction.afterSwitch = false;
+
+        if (activeExtraction.isReasoning) {
+          activeExtraction.isFirstReasoning = false;
+        } else {
+          activeExtraction.isFirstText = false;
+        }
+      }
+
+      function flushExtraction(
+        activeExtraction: ExtractionState,
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>
+      ) {
+        publish(activeExtraction, controller, activeExtraction.buffer);
+        activeExtraction.buffer = "";
+        activeExtraction.pendingBufferSeq = undefined;
+      }
+
+      function flushAll(
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>
+      ) {
+        const pendingItems: Array<
+          | { kind: "buffer"; seq: number; extraction: ExtractionState }
+          | {
+              kind: "text-start";
+              seq: number;
+              id: string;
+              chunk: LanguageModelV4StreamPart;
+            }
+        > = [];
+
+        for (const activeExtraction of Object.values(reasoningExtractions)) {
+          if (activeExtraction.buffer.length > 0) {
+            pendingItems.push({
+              kind: "buffer",
+              seq: activeExtraction.pendingBufferSeq ?? Number.MAX_SAFE_INTEGER,
+              extraction: activeExtraction,
+            });
+          }
+        }
+
+        for (const [id, delayedTextStart] of delayedTextStarts) {
+          const activeExtraction = reasoningExtractions[id];
+          if (activeExtraction && activeExtraction.buffer.length > 0) {
+            continue;
+          }
+          pendingItems.push({
+            kind: "text-start",
+            seq: delayedTextStart.seq,
+            id,
+            chunk: delayedTextStart.chunk,
+          });
+        }
+
+        pendingItems.sort((a, b) => a.seq - b.seq);
+
+        for (const item of pendingItems) {
+          if (item.kind === "buffer") {
+            flushExtraction(item.extraction, controller);
+          } else if (delayedTextStarts.has(item.id)) {
+            controller.enqueue(item.chunk);
+            delayedTextStarts.delete(item.id);
+          }
+        }
+
+        for (const delayedTextStart of delayedTextStarts.values()) {
+          controller.enqueue(delayedTextStart.chunk);
+        }
+        delayedTextStarts.clear();
+      }
 
       return {
         stream: stream.pipeThrough(
@@ -141,13 +282,28 @@ export function extractReasoningMiddleware({
               // Do not send `text-start` before `reasoning-start`
               // https://github.com/vercel/ai/issues/7774
               if (chunk.type === "text-start") {
-                delayedTextStart = chunk;
+                delayedTextStarts.set(chunk.id, { chunk, seq: eventSeq++ });
                 return;
               }
 
-              if (chunk.type === "text-end" && delayedTextStart) {
-                controller.enqueue(delayedTextStart);
-                delayedTextStart = undefined;
+              if (chunk.type === "text-end") {
+                const activeExtraction = reasoningExtractions[chunk.id];
+                if (activeExtraction) {
+                  flushExtraction(activeExtraction, controller);
+                }
+                const delayedTextStart = delayedTextStarts.get(chunk.id);
+                if (delayedTextStart) {
+                  controller.enqueue(delayedTextStart.chunk);
+                  delayedTextStarts.delete(chunk.id);
+                }
+                controller.enqueue(chunk);
+                return;
+              }
+
+              if (chunk.type === "finish") {
+                flushAll(controller);
+                controller.enqueue(chunk);
+                return;
               }
 
               if (chunk.type !== "text-delta") {
@@ -162,64 +318,12 @@ export function extractReasoningMiddleware({
                   afterSwitch: false,
                   isReasoning: startWithReasoning,
                   buffer: "",
-                  idCounter: 0,
                   textId: chunk.id,
                 };
               }
 
               const activeExtraction = reasoningExtractions[chunk.id];
               activeExtraction.buffer += chunk.delta;
-
-              function publish(text: string) {
-                if (text.length === 0) {
-                  return;
-                }
-
-                const prefix =
-                  activeExtraction.afterSwitch &&
-                  (activeExtraction.isReasoning
-                    ? !activeExtraction.isFirstReasoning
-                    : !activeExtraction.isFirstText)
-                    ? separator
-                    : "";
-
-                if (
-                  activeExtraction.isReasoning &&
-                  (activeExtraction.afterSwitch ||
-                    activeExtraction.isFirstReasoning)
-                ) {
-                  controller.enqueue({
-                    type: "reasoning-start",
-                    id: `reasoning-${activeExtraction.idCounter}`,
-                  });
-                }
-
-                if (activeExtraction.isReasoning) {
-                  controller.enqueue({
-                    type: "reasoning-delta",
-                    delta: prefix + text,
-                    id: `reasoning-${activeExtraction.idCounter}`,
-                  });
-                } else {
-                  if (delayedTextStart) {
-                    controller.enqueue(delayedTextStart);
-                    delayedTextStart = undefined;
-                  }
-                  controller.enqueue({
-                    type: "text-delta",
-                    delta: prefix + text,
-                    id: activeExtraction.textId,
-                  });
-                }
-
-                activeExtraction.afterSwitch = false;
-
-                if (activeExtraction.isReasoning) {
-                  activeExtraction.isFirstReasoning = false;
-                } else {
-                  activeExtraction.isFirstText = false;
-                }
-              }
 
               do {
                 const nextTag = activeExtraction.isReasoning
@@ -232,12 +336,21 @@ export function extractReasoningMiddleware({
                 );
 
                 if (startIndex == null) {
-                  publish(activeExtraction.buffer);
+                  publish(
+                    activeExtraction,
+                    controller,
+                    activeExtraction.buffer
+                  );
                   activeExtraction.buffer = "";
+                  activeExtraction.pendingBufferSeq = undefined;
                   break;
                 }
 
-                publish(activeExtraction.buffer.slice(0, startIndex));
+                publish(
+                  activeExtraction,
+                  controller,
+                  activeExtraction.buffer.slice(0, startIndex)
+                );
 
                 const foundFullMatch =
                   startIndex + nextTag.length <= activeExtraction.buffer.length;
@@ -246,31 +359,39 @@ export function extractReasoningMiddleware({
                   activeExtraction.buffer = activeExtraction.buffer.slice(
                     startIndex + nextTag.length
                   );
+                  activeExtraction.pendingBufferSeq = undefined;
 
                   if (activeExtraction.isReasoning) {
                     // Empty reasoning blocks still need start/end pair
                     if (activeExtraction.isFirstReasoning) {
                       controller.enqueue({
                         type: "reasoning-start",
-                        id: `reasoning-${activeExtraction.idCounter}`,
+                        id: getReasoningId(activeExtraction),
                       });
                     }
 
                     controller.enqueue({
                       type: "reasoning-end",
-                      id: `reasoning-${activeExtraction.idCounter}`,
+                      id: getReasoningId(activeExtraction),
                     });
-                    activeExtraction.idCounter += 1;
+                    activeExtraction.reasoningId = undefined;
                   }
 
                   activeExtraction.isReasoning = !activeExtraction.isReasoning;
                   activeExtraction.afterSwitch = true;
                 } else {
+                  if (startIndex > 0) {
+                    activeExtraction.pendingBufferSeq = undefined;
+                  }
                   activeExtraction.buffer =
                     activeExtraction.buffer.slice(startIndex);
+                  activeExtraction.pendingBufferSeq ??= eventSeq++;
                   break;
                 }
               } while (true);
+            },
+            flush: (controller) => {
+              flushAll(controller);
             },
           })
         ),

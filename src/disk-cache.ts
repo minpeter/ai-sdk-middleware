@@ -15,6 +15,49 @@ import type {
 
 declare const __PACKAGE_VERSION__: string;
 
+const VALID_FINISH_REASONS = new Set([
+  "stop",
+  "length",
+  "content-filter",
+  "tool-calls",
+  "error",
+  "other",
+]);
+
+const SHARED_PART_REQUIRED_STRING_FIELDS: Record<string, readonly string[]> = {
+  file: ["mediaType"],
+  "reasoning-file": ["mediaType"],
+  source: ["id", "sourceType"],
+  "tool-call": ["toolCallId", "toolName"],
+  "tool-result": ["toolCallId", "toolName"],
+  "tool-approval-request": ["approvalId", "toolCallId"],
+  custom: ["kind"],
+};
+
+const CONTENT_REQUIRED_STRING_FIELDS: Record<string, readonly string[]> = {
+  ...SHARED_PART_REQUIRED_STRING_FIELDS,
+  text: ["text"],
+  reasoning: ["text"],
+};
+
+const STREAM_PART_REQUIRED_STRING_FIELDS: Record<string, readonly string[]> = {
+  ...SHARED_PART_REQUIRED_STRING_FIELDS,
+  "text-start": ["id"],
+  "text-delta": ["id", "delta"],
+  "text-end": ["id"],
+  "reasoning-start": ["id"],
+  "reasoning-delta": ["id", "delta"],
+  "reasoning-end": ["id"],
+  "tool-input-start": ["id", "toolName"],
+  "tool-input-delta": ["id", "delta"],
+  "tool-input-end": ["id"],
+  "stream-start": [],
+  "response-metadata": [],
+  finish: [],
+  raw: [],
+  error: [],
+};
+
 export interface DiskCacheMiddlewareOptions {
   cacheDir?: string;
   debug?: boolean;
@@ -43,6 +86,81 @@ interface CachedStreamResult {
 
 type CachedResult = CachedGenerateResult | CachedStreamResult;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidFinishReason(value: unknown): value is { unified: string } {
+  return (
+    isRecord(value) &&
+    typeof value.unified === "string" &&
+    VALID_FINISH_REASONS.has(value.unified)
+  );
+}
+
+function isValidUsage(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isRecord(value.inputTokens) &&
+    isRecord(value.outputTokens)
+  );
+}
+
+function hasValidTypedPart(
+  part: unknown,
+  requiredFieldsByType: Record<string, readonly string[]>
+): part is Record<string, unknown> & { type: string } {
+  if (!isRecord(part) || typeof part.type !== "string") {
+    return false;
+  }
+  const requiredFields = requiredFieldsByType[part.type];
+  if (!requiredFields) {
+    return false;
+  }
+  return requiredFields.every((field) => typeof part[field] === "string");
+}
+
+function isValidStreamPart(part: unknown): part is LanguageModelV4StreamPart {
+  if (!hasValidTypedPart(part, STREAM_PART_REQUIRED_STRING_FIELDS)) {
+    return false;
+  }
+  if (part.type === "finish") {
+    return isValidFinishReason(part.finishReason) && isValidUsage(part.usage);
+  }
+  if (part.type === "stream-start") {
+    return Array.isArray(part.warnings);
+  }
+  return true;
+}
+
+function isCachedResult(value: unknown): value is CachedResult {
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (value.type === "stream") {
+    if (!Array.isArray(value.parts) || value.parts.length === 0) {
+      return false;
+    }
+    if (!value.parts.every(isValidStreamPart)) {
+      return false;
+    }
+    const lastPart = value.parts.at(-1);
+    return (
+      lastPart?.type === "finish" && !isErrorFinishReason(lastPart.finishReason)
+    );
+  }
+  return (
+    value.type === "generate" &&
+    Array.isArray(value.content) &&
+    value.content.every((part) =>
+      hasValidTypedPart(part, CONTENT_REQUIRED_STRING_FIELDS)
+    ) &&
+    isValidFinishReason(value.finishReason) &&
+    !isErrorFinishReason(value.finishReason) &&
+    isValidUsage(value.usage)
+  );
+}
+
 function defaultGenerateKey(modelId: string, params: unknown): string {
   const serialized = JSON.stringify(
     { version: __PACKAGE_VERSION__, modelId, params },
@@ -66,7 +184,10 @@ function getCachePath(cacheDir: string, key: string): string {
 async function readCache(cachePath: string): Promise<CachedResult | null> {
   try {
     const content = await readFile(cachePath, "utf-8");
-    const parsed = JSON.parse(content) as CachedResult;
+    const parsed: unknown = JSON.parse(content);
+    if (!isCachedResult(parsed)) {
+      return null;
+    }
     if (parsed.response && typeof parsed.response === "object") {
       const resp = parsed.response as Record<string, unknown>;
       if (typeof resp.timestamp === "string") {
@@ -120,7 +241,7 @@ function isErrorFinishReason(finishReason: FinishReasonLike): boolean {
 export function createDiskCacheMiddleware(
   options: DiskCacheMiddlewareOptions = {}
 ): LanguageModelV4Middleware {
-  const generateKey = options.generateKey ?? defaultGenerateKey;
+  const customGenerateKey = options.generateKey;
   const resolvedCacheDir = resolve(options.cacheDir ?? ".ai-cache");
 
   const envEnabled = process.env.AI_CACHE_ENABLED;
@@ -146,6 +267,20 @@ export function createDiskCacheMiddleware(
         console.log(`[ai-cache] ${msg}`, data ?? "")
     : () => undefined;
 
+  function createCacheKey(modelId: string, params: unknown): string | null {
+    try {
+      if (!customGenerateKey) {
+        return defaultGenerateKey(modelId, params);
+      }
+      return createHash("sha256")
+        .update(customGenerateKey(modelId, params))
+        .digest("hex");
+    } catch (error) {
+      log("SKIP cache (key generation failed)", error);
+      return null;
+    }
+  }
+
   if (!enabled) {
     return {
       specificationVersion: "v4",
@@ -159,7 +294,10 @@ export function createDiskCacheMiddleware(
     transformParams: async ({ params }) => params,
 
     wrapGenerate: async ({ doGenerate, params, model }) => {
-      const cacheKey = generateKey(model.modelId, params);
+      const cacheKey = createCacheKey(model.modelId, params);
+      if (!cacheKey) {
+        return doGenerate();
+      }
       const cachePath = getCachePath(resolvedCacheDir, cacheKey);
 
       if (!forceRefresh) {
@@ -203,7 +341,10 @@ export function createDiskCacheMiddleware(
     },
 
     wrapStream: async ({ doStream, params, model }) => {
-      const cacheKey = generateKey(model.modelId, params);
+      const cacheKey = createCacheKey(model.modelId, params);
+      if (!cacheKey) {
+        return doStream();
+      }
       const cachePath = getCachePath(resolvedCacheDir, cacheKey);
 
       if (!forceRefresh) {
@@ -238,13 +379,13 @@ export function createDiskCacheMiddleware(
             collectedParts.push(chunk);
             controller.enqueue(chunk);
           },
-          flush() {
+          async flush() {
             const finishPart = collectedParts.find((p) => p.type === "finish");
-            if (finishPart && isErrorFinishReason(finishPart.finishReason)) {
+            if (!finishPart || isErrorFinishReason(finishPart.finishReason)) {
               return;
             }
 
-            writeCache(cachePath, {
+            await writeCache(cachePath, {
               type: "stream",
               parts: collectedParts,
               response: result.response,
