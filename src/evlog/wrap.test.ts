@@ -411,8 +411,7 @@ describe('createAILogger', () => {
       const result = await wrappedModel.doStream(createMockCallOptions())
       const outputChunks = await consumeStream(result.stream)
 
-      expect(outputChunks).toHaveLength(inputChunks.length)
-      expect(outputChunks.map(c => c.type)).toEqual(['text-start', 'text-delta', 'text-end', 'finish'])
+      expect(outputChunks).toEqual(inputChunks)
     })
   })
 })

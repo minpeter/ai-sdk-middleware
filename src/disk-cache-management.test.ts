@@ -6,14 +6,18 @@ import { clearDiskCache, getCacheStats } from "./disk-cache";
 describe("clearDiskCache", () => {
   it("should remove cache directory", async () => {
     const cacheDir = ".test-clear-cache";
-    mkdirSync(resolve(cacheDir), { recursive: true });
-    writeFileSync(join(resolve(cacheDir), "test.json"), "{}");
+    try {
+      mkdirSync(resolve(cacheDir), { recursive: true });
+      writeFileSync(join(resolve(cacheDir), "test.json"), "{}");
 
-    expect(existsSync(resolve(cacheDir))).toBe(true);
+      expect(existsSync(resolve(cacheDir))).toBe(true);
 
-    await clearDiskCache(cacheDir);
+      await clearDiskCache(cacheDir);
 
-    expect(existsSync(resolve(cacheDir))).toBe(false);
+      expect(existsSync(resolve(cacheDir))).toBe(false);
+    } finally {
+      await clearDiskCache(cacheDir);
+    }
   });
 
   it("should not throw for non-existent directory", async () => {

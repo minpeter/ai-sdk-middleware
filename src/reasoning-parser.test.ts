@@ -555,7 +555,42 @@ describe("extractReasoningMiddleware wrapStream", () => {
     expect(reasoning).toBe("plan</thi");
   });
 
-  it("flushes a partial tag before a terminal stream error", async () => {
+  it("does not flush partial tag or delayed text-start on nonterminal error chunks", async () => {
+    const middleware = extractReasoningMiddleware({
+      openingTag: "<think>",
+      closingTag: "</think>",
+    });
+
+    const output = await runWrapStream(middleware, [
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "<thi" },
+      { type: "error", error: "transient warning" },
+      { type: "text-delta", id: "t1", delta: "nk>reason</think>answer" },
+      { type: "text-end", id: "t1" },
+      {
+        type: "finish",
+        usage: createUsage(),
+        finishReason: { unified: "stop", raw: "stop" },
+      },
+    ]);
+
+    expect(output).toEqual([
+      { type: "error", error: "transient warning" },
+      { type: "reasoning-start", id: "reasoning-0" },
+      { type: "reasoning-delta", id: "reasoning-0", delta: "reason" },
+      { type: "reasoning-end", id: "reasoning-0" },
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "answer" },
+      { type: "text-end", id: "t1" },
+      {
+        type: "finish",
+        usage: createUsage(),
+        finishReason: { unified: "stop", raw: "stop" },
+      },
+    ]);
+  });
+
+  it("flushes a partial tag on stream closure after an error chunk", async () => {
     const middleware = extractReasoningMiddleware({
       openingTag: "<think>",
       closingTag: "</think>",
@@ -566,16 +601,68 @@ describe("extractReasoningMiddleware wrapStream", () => {
       { type: "error", error: "provider failed" },
     ]);
 
-    expect(output.map((part) => part.type)).toEqual([
-      "text-delta",
-      "text-delta",
-      "error",
+    expect(output).toEqual([
+      { type: "text-delta", id: "t1", delta: "answer" },
+      { type: "error", error: "provider failed" },
+      { type: "text-delta", id: "t1", delta: "<thi" },
     ]);
-    const text = output
-      .filter((part) => part.type === "text-delta")
-      .map((part) => part.delta)
-      .join("");
-    expect(text).toBe("answer<thi");
+  });
+
+  it("flushes interleaved residual partial tag buffers in source arrival order", async () => {
+    const middleware = extractReasoningMiddleware({
+      openingTag: "<think>",
+      closingTag: "</think>",
+    });
+
+    const output = await runWrapStream(middleware, [
+      { type: "text-delta", id: "a", delta: "A" },
+      { type: "text-delta", id: "b", delta: "B<thi" },
+      { type: "text-delta", id: "a", delta: "<th" },
+      {
+        type: "finish",
+        usage: createUsage(),
+        finishReason: { unified: "stop", raw: "stop" },
+      },
+    ]);
+
+    expect(output).toEqual([
+      { type: "text-delta", id: "a", delta: "A" },
+      { type: "text-delta", id: "b", delta: "B" },
+      { type: "text-delta", id: "b", delta: "<thi" },
+      { type: "text-delta", id: "a", delta: "<th" },
+      {
+        type: "finish",
+        usage: createUsage(),
+        finishReason: { unified: "stop", raw: "stop" },
+      },
+    ]);
+  });
+
+  it("preserves arrival order between delayed text-starts and buffered partials on flush", async () => {
+    const middleware = extractReasoningMiddleware({
+      openingTag: "<think>",
+      closingTag: "</think>",
+    });
+
+    const output = await runWrapStream(middleware, [
+      { type: "text-start", id: "a" },
+      { type: "text-delta", id: "b", delta: "<thi" },
+      {
+        type: "finish",
+        usage: createUsage(),
+        finishReason: { unified: "stop", raw: "stop" },
+      },
+    ]);
+
+    expect(output).toEqual([
+      { type: "text-start", id: "a" },
+      { type: "text-delta", id: "b", delta: "<thi" },
+      {
+        type: "finish",
+        usage: createUsage(),
+        finishReason: { unified: "stop", raw: "stop" },
+      },
+    ]);
   });
 
   it("emits a start and end pair for an empty reasoning block", async () => {

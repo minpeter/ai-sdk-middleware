@@ -135,13 +135,18 @@ export function extractReasoningMiddleware({
         isFirstReasoning: boolean;
         isFirstText: boolean;
         isReasoning: boolean;
+        pendingBufferSeq?: number;
         reasoningId?: string;
         textId: string;
       }
 
       const reasoningExtractions: Record<string, ExtractionState> = {};
-      const delayedTextStarts = new Map<string, LanguageModelV4StreamPart>();
+      const delayedTextStarts = new Map<
+        string,
+        { chunk: LanguageModelV4StreamPart; seq: number }
+      >();
       let reasoningIdCounter = 0;
+      let eventSeq = 0;
 
       function getReasoningId(activeExtraction: ExtractionState): string {
         activeExtraction.reasoningId ??= `reasoning-${reasoningIdCounter++}`;
@@ -186,7 +191,7 @@ export function extractReasoningMiddleware({
             activeExtraction.textId
           );
           if (delayedTextStart) {
-            controller.enqueue(delayedTextStart);
+            controller.enqueue(delayedTextStart.chunk);
             delayedTextStarts.delete(activeExtraction.textId);
           }
           controller.enqueue({
@@ -211,16 +216,58 @@ export function extractReasoningMiddleware({
       ) {
         publish(activeExtraction, controller, activeExtraction.buffer);
         activeExtraction.buffer = "";
+        activeExtraction.pendingBufferSeq = undefined;
       }
 
       function flushAll(
         controller: TransformStreamDefaultController<LanguageModelV4StreamPart>
       ) {
+        const pendingItems: Array<
+          | { kind: "buffer"; seq: number; extraction: ExtractionState }
+          | {
+              kind: "text-start";
+              seq: number;
+              id: string;
+              chunk: LanguageModelV4StreamPart;
+            }
+        > = [];
+
         for (const activeExtraction of Object.values(reasoningExtractions)) {
-          flushExtraction(activeExtraction, controller);
+          if (activeExtraction.buffer.length > 0) {
+            pendingItems.push({
+              kind: "buffer",
+              seq: activeExtraction.pendingBufferSeq ?? Number.MAX_SAFE_INTEGER,
+              extraction: activeExtraction,
+            });
+          }
         }
+
+        for (const [id, delayedTextStart] of delayedTextStarts) {
+          const activeExtraction = reasoningExtractions[id];
+          if (activeExtraction && activeExtraction.buffer.length > 0) {
+            continue;
+          }
+          pendingItems.push({
+            kind: "text-start",
+            seq: delayedTextStart.seq,
+            id,
+            chunk: delayedTextStart.chunk,
+          });
+        }
+
+        pendingItems.sort((a, b) => a.seq - b.seq);
+
+        for (const item of pendingItems) {
+          if (item.kind === "buffer") {
+            flushExtraction(item.extraction, controller);
+          } else if (delayedTextStarts.has(item.id)) {
+            controller.enqueue(item.chunk);
+            delayedTextStarts.delete(item.id);
+          }
+        }
+
         for (const delayedTextStart of delayedTextStarts.values()) {
-          controller.enqueue(delayedTextStart);
+          controller.enqueue(delayedTextStart.chunk);
         }
         delayedTextStarts.clear();
       }
@@ -235,7 +282,7 @@ export function extractReasoningMiddleware({
               // Do not send `text-start` before `reasoning-start`
               // https://github.com/vercel/ai/issues/7774
               if (chunk.type === "text-start") {
-                delayedTextStarts.set(chunk.id, chunk);
+                delayedTextStarts.set(chunk.id, { chunk, seq: eventSeq++ });
                 return;
               }
 
@@ -246,14 +293,14 @@ export function extractReasoningMiddleware({
                 }
                 const delayedTextStart = delayedTextStarts.get(chunk.id);
                 if (delayedTextStart) {
-                  controller.enqueue(delayedTextStart);
+                  controller.enqueue(delayedTextStart.chunk);
                   delayedTextStarts.delete(chunk.id);
                 }
                 controller.enqueue(chunk);
                 return;
               }
 
-              if (chunk.type === "finish" || chunk.type === "error") {
+              if (chunk.type === "finish") {
                 flushAll(controller);
                 controller.enqueue(chunk);
                 return;
@@ -295,6 +342,7 @@ export function extractReasoningMiddleware({
                     activeExtraction.buffer
                   );
                   activeExtraction.buffer = "";
+                  activeExtraction.pendingBufferSeq = undefined;
                   break;
                 }
 
@@ -311,6 +359,7 @@ export function extractReasoningMiddleware({
                   activeExtraction.buffer = activeExtraction.buffer.slice(
                     startIndex + nextTag.length
                   );
+                  activeExtraction.pendingBufferSeq = undefined;
 
                   if (activeExtraction.isReasoning) {
                     // Empty reasoning blocks still need start/end pair
@@ -331,8 +380,12 @@ export function extractReasoningMiddleware({
                   activeExtraction.isReasoning = !activeExtraction.isReasoning;
                   activeExtraction.afterSwitch = true;
                 } else {
+                  if (startIndex > 0) {
+                    activeExtraction.pendingBufferSeq = undefined;
+                  }
                   activeExtraction.buffer =
                     activeExtraction.buffer.slice(startIndex);
+                  activeExtraction.pendingBufferSeq ??= eventSeq++;
                   break;
                 }
               } while (true);

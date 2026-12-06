@@ -7,7 +7,7 @@ import {
   createAccumulatorState,
   flushState,
   formatTelemetryError,
-  recordCostUsage,
+  recordEmbedding,
 } from './state'
 import type {
   AccumulatorState,
@@ -86,28 +86,6 @@ function recordGenerationEnd(state: AccumulatorState, log: RequestLogger): void 
   flushState(log, state)
 }
 
-function recordEmbedEnd(
-  state: AccumulatorState,
-  log: RequestLogger,
-  event: V7EmbedEndEvent,
-): void {
-  state.calls++
-  state.usage.inputTokens += event.usage.tokens
-  recordCostUsage(state, event.modelId, event.usage.tokens, 0)
-  const dimensions = event.embeddings[0]?.length
-  state.embedding = {
-    tokens: (state.embedding?.tokens ?? 0) + event.usage.tokens,
-    model: event.modelId,
-    ...(dimensions !== undefined
-      ? { dimensions }
-      : state.embedding?.dimensions
-        ? { dimensions: state.embedding.dimensions }
-        : {}),
-    count: (state.embedding?.count ?? 0) + event.values.length,
-  }
-  flushState(log, state)
-}
-
 function finalizeIntegration(integration: EvlogTelemetryIntegration): EvlogTelemetry {
   if (typeof bindTelemetryIntegration === 'function') {
     return bindTelemetryIntegration(integration)
@@ -157,7 +135,13 @@ export function createEvlogIntegration(
     }
 
     onEmbedEnd(event: unknown) {
-      recordEmbedEnd(state, log, event as V7EmbedEndEvent)
+      const embedEvent = event as V7EmbedEndEvent
+      recordEmbedding(log, state, {
+        tokens: embedEvent.usage.tokens,
+        model: embedEvent.modelId,
+        dimensions: embedEvent.embeddings[0]?.length,
+        count: embedEvent.values.length,
+      })
     }
 
     onAbort(event: unknown) {

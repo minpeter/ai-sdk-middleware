@@ -38,7 +38,14 @@ export function resolveProviderAndModel(provider: string, modelId: string): { pr
 }
 
 function freshWatermarks(): Watermarks {
-  return { toolCalls: 0, toolCallInputs: 0, stepsUsage: 0, toolExecutions: 0, models: new Set() }
+  return {
+    toolCalls: 0,
+    toolCallInputs: 0,
+    stepsUsage: 0,
+    toolExecutions: 0,
+    models: new Set(),
+    estimatedCostEmitted: false,
+  }
 }
 
 function resolveToolInputs(raw?: boolean | ToolInputsOptions): { enabled: boolean, options: ToolInputsOptions | undefined } {
@@ -57,6 +64,7 @@ export function processToolInput(
     value = options.transform(value, toolName)
   }
   if (options?.maxLength !== undefined) {
+    const maxLength = Math.max(0, options.maxLength)
     let str: string
     if (typeof value === 'string') {
       str = value
@@ -67,8 +75,8 @@ export function processToolInput(
         str = String(value)
       }
     }
-    if (str.length > options.maxLength) {
-      return `${str.slice(0, options.maxLength)}…`
+    if (str.length > maxLength) {
+      return `${str.slice(0, maxLength)}…`
     }
   }
   return value
@@ -122,7 +130,7 @@ export function computeEstimatedCost(state: AccumulatorState): number | undefine
     total += (usage.inputTokens / 1_000_000) * pricing.input
     total += (usage.outputTokens / 1_000_000) * pricing.output
   }
-  return total > 0 ? Math.round(total * 1_000_000) / 1_000_000 : undefined
+  return total >= 0 ? Math.round(total * 1_000_000) / 1_000_000 : undefined
 }
 
 export function recordCostUsage(
@@ -269,8 +277,53 @@ export function flushState(log: RequestLogger, state: AccumulatorState): void {
   if (data.stepsUsage) flushed.stepsUsage = state.stepsUsage.length
   if (data.models) for (const model of data.models) flushed.models.add(model)
 
+  if (data.estimatedCost !== undefined) {
+    flushed.estimatedCostEmitted = true
+  } else if (flushed.estimatedCostEmitted) {
+    const currentAi = log.getContext?.()?.ai
+    if (currentAi && typeof currentAi === 'object' && !Array.isArray(currentAi)) {
+      delete (currentAi as Record<string, unknown>).estimatedCost
+    }
+    flushed.estimatedCostEmitted = false
+  }
+
   log.set({ ai: data } as Record<string, unknown>)
   if (state.subscribers.size > 0) notifySubscribers(state)
+}
+
+export function recordEmbedding(
+  log: RequestLogger,
+  state: AccumulatorState,
+  input: {
+    tokens: number
+    model?: string
+    dimensions?: number
+    count?: number
+  },
+): void {
+  state.calls++
+  state.usage.inputTokens += input.tokens
+  recordCostUsage(state, input.model, input.tokens, 0)
+  const prev = state.embedding
+  state.embedding = {
+    tokens: (prev?.tokens ?? 0) + input.tokens,
+    ...(input.model !== undefined
+      ? { model: input.model }
+      : prev?.model !== undefined
+        ? { model: prev.model }
+        : {}),
+    ...(input.dimensions !== undefined
+      ? { dimensions: input.dimensions }
+      : prev?.dimensions !== undefined
+        ? { dimensions: prev.dimensions }
+        : {}),
+    ...(input.count !== undefined
+      ? { count: (prev?.count ?? 0) + input.count }
+      : prev?.count !== undefined
+        ? { count: prev.count }
+        : {}),
+  }
+  flushState(log, state)
 }
 
 export function recordModel(

@@ -95,6 +95,8 @@ export function buildMiddlewareFromState(
       let streamModelId: string | undefined
       let streamResponseId: string | undefined
       const streamToolCalls: string[] = []
+      const seenStreamToolCallIds = new Set<string>()
+      const recordedStreamToolInputIds = new Set<string>()
       const streamToolInputBuffers = new Map<string, { name: string, chunks: string[] }>()
       let streamError: string | undefined
       const streamTextChunks: string[] = []
@@ -167,6 +169,7 @@ export function buildMiddlewareFromState(
           if (chunk.type === 'text-delta') streamTextChunks.push(chunk.delta)
 
           if (chunk.type === 'tool-input-start') {
+            seenStreamToolCallIds.add(chunk.id)
             streamToolCalls.push(chunk.toolName)
             if (state.toolInputs) {
               streamToolInputBuffers.set(chunk.id, { name: chunk.toolName, chunks: [] })
@@ -186,6 +189,23 @@ export function buildMiddlewareFromState(
                 input: processToolInput(raw, buffer.name, state.toolInputsOptions),
               })
               streamToolInputBuffers.delete(chunk.id)
+              recordedStreamToolInputIds.add(chunk.id)
+            }
+          }
+
+          if (chunk.type === 'tool-call') {
+            if (!seenStreamToolCallIds.has(chunk.toolCallId)) {
+              seenStreamToolCallIds.add(chunk.toolCallId)
+              streamToolCalls.push(chunk.toolName)
+            }
+            if (state.toolInputs && !recordedStreamToolInputIds.has(chunk.toolCallId)) {
+              streamToolInputBuffers.delete(chunk.toolCallId)
+              recordedStreamToolInputIds.add(chunk.toolCallId)
+              const raw = typeof chunk.input === 'string' ? safeParseJSON(chunk.input) : chunk.input
+              state.allToolCallInputs.push({
+                name: chunk.toolName,
+                input: processToolInput(raw, chunk.toolName, state.toolInputsOptions),
+              })
             }
           }
 

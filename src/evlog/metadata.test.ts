@@ -528,5 +528,32 @@ describe('createAILogger', () => {
       const aiData = defined(wide.ai, 'wide event ai') as Record<string, unknown>
       expect(aiData.models).toEqual(['gemini-3-flash', 'claude-sonnet-4.6'])
     })
+
+    it('clears stale estimatedCost on the real wide event after an unattributed embed', async () => {
+      const log = createLogger()
+      const ai = createAILogger(log, {
+        cost: { 'claude-sonnet-4.6': { input: 3, output: 15 } },
+      })
+      const model = createMockModel({ modelId: 'claude-sonnet-4.6' })
+      const wrappedModel = ai.wrap(model)
+
+      vi.mocked(model.doGenerate).mockResolvedValue({
+        content: [],
+        finishReason: createFinishReason(),
+        usage: createMockUsage({ inputTotal: 1_000_000, outputTotal: 0 }),
+        response: { modelId: 'claude-sonnet-4.6' },
+      })
+
+      await wrappedModel.doGenerate(createMockCallOptions())
+      expect(ai.getEstimatedCost()).toBe(3)
+
+      ai.captureEmbed({ usage: { tokens: 100 } })
+      expect(ai.getEstimatedCost()).toBeUndefined()
+
+      const wide = defined(log.emit({ _forceKeep: true }), 'wide event')
+      const aiData = defined(wide.ai, 'wide event ai') as Record<string, unknown>
+      expect(aiData.estimatedCost).toBeUndefined()
+      expect('estimatedCost' in aiData).toBe(false)
+    })
   })
 })

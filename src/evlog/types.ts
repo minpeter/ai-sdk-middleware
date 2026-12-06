@@ -136,6 +136,7 @@ export interface Watermarks {
   stepsUsage: number
   toolExecutions: number
   models: Set<string>
+  estimatedCostEmitted: boolean
 }
 
 /** @internal Shared mutable state; public consumers should use `getMetadata()`. */

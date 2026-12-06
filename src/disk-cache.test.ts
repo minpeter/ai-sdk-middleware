@@ -24,6 +24,7 @@ describe("createDiskCacheMiddleware", () => {
   afterEach(async () => {
     await clearDiskCache(TEST_CACHE_DIR);
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 
   describe("wrapGenerate", () => {
@@ -449,6 +450,124 @@ describe("createDiskCacheMiddleware", () => {
       } as never);
 
       expect(callCount).toBe(1);
+    });
+
+    it("should ignore cached generate payloads with malformed content, finishReason, or usage", async () => {
+      const invalidPayloads = [
+        {
+          type: "generate",
+          content: [{ type: "text" }],
+          finishReason: createFinishReason("stop"),
+          usage: createUsage(),
+        },
+        {
+          type: "generate",
+          content: [{ type: "unknown-part" }],
+          finishReason: createFinishReason("stop"),
+          usage: createUsage(),
+        },
+        {
+          type: "generate",
+          content: [],
+          finishReason: {},
+          usage: createUsage(),
+        },
+        {
+          type: "generate",
+          content: [],
+          finishReason: createFinishReason("error"),
+          usage: createUsage(),
+        },
+        {
+          type: "generate",
+          content: [],
+          finishReason: createFinishReason("stop"),
+          usage: {},
+        },
+      ];
+
+      for (const [index, payload] of invalidPayloads.entries()) {
+        const rawCacheKey = `invalid-generate-detail-${index}`;
+        const cacheKey = createHash("sha256").update(rawCacheKey).digest("hex");
+        const cacheSubDir = join(resolve(TEST_CACHE_DIR), cacheKey.slice(0, 2));
+        mkdirSync(cacheSubDir, { recursive: true });
+        writeFileSync(
+          join(cacheSubDir, `${cacheKey}.json`),
+          JSON.stringify(payload)
+        );
+
+        const middleware = createDiskCacheMiddleware({
+          cacheDir: TEST_CACHE_DIR,
+          generateKey: () => rawCacheKey,
+        });
+        let callCount = 0;
+        const doGenerate = () => {
+          callCount++;
+          return Promise.resolve({
+            content: [{ type: "text" as const, text: "fresh" }],
+            finishReason: createFinishReason("stop"),
+            usage: createUsage(),
+            warnings: [],
+          });
+        };
+        const wrapGenerate = middleware.wrapGenerate;
+        expect(wrapGenerate).toBeDefined();
+        if (!wrapGenerate) {
+          return;
+        }
+
+        const result = await wrapGenerate({
+          doGenerate,
+          params: createMockParams(`invalid-${index}`),
+          model: createMockModel("test-model"),
+        } as never);
+
+        expect(callCount).toBe(1);
+        expect(result.content).toEqual([{ type: "text", text: "fresh" }]);
+      }
+    });
+
+    it("should not collide when custom generateKey returns both a raw key and its SHA-256 digest", async () => {
+      const rawKey = "foo";
+      const hashedKey = createHash("sha256").update(rawKey).digest("hex");
+      const middleware = createDiskCacheMiddleware({
+        cacheDir: TEST_CACHE_DIR,
+        generateKey: (_modelId, params) =>
+          (params as { prompt: string }).prompt,
+      });
+      let callCount = 0;
+      const doGenerate = () => {
+        callCount++;
+        return Promise.resolve({
+          content: [{ type: "text" as const, text: `response-${callCount}` }],
+          finishReason: createFinishReason("stop"),
+          usage: createUsage(),
+          warnings: [],
+        });
+      };
+      const wrapGenerate = middleware.wrapGenerate;
+      expect(wrapGenerate).toBeDefined();
+      if (!wrapGenerate) {
+        return;
+      }
+
+      const rawResult = await wrapGenerate({
+        doGenerate,
+        params: createMockParams(rawKey),
+        model: createMockModel("test"),
+      } as never);
+      const hashedResult = await wrapGenerate({
+        doGenerate,
+        params: createMockParams(hashedKey),
+        model: createMockModel("test"),
+      } as never);
+
+      expect(callCount).toBe(2);
+      expect(rawResult.content).toEqual([{ type: "text", text: "response-1" }]);
+      expect(hashedResult.content).toEqual([
+        { type: "text", text: "response-2" },
+      ]);
+      expect((await getCacheStats(TEST_CACHE_DIR)).generateCount).toBe(2);
     });
 
     it("should bypass caching when default key serialization fails", async () => {

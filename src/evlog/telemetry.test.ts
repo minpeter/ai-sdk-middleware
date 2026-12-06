@@ -198,6 +198,59 @@ describe('createAILogger', () => {
       expect(ai.getEstimatedCost()).toBeUndefined()
     })
 
+    it('returns $0 estimatedCost when a configured model has zero rates', async () => {
+      const log = createMockLogger()
+      const ai = createAILogger(log, {
+        cost: { 'local-free': { input: 0, output: 0 } },
+      })
+      const model = createMockModel({ modelId: 'local-free' })
+      const wrappedModel = ai.wrap(model)
+
+      vi.mocked(model.doGenerate).mockResolvedValue(asGenerateResult({
+        content: [],
+        finishReason: createFinishReason(),
+        usage: createMockUsage({ inputTotal: 1_000, outputTotal: 500 }),
+        response: { modelId: 'local-free' },
+      }))
+
+      await wrappedModel.doGenerate(createMockCallOptions())
+
+      expect(ai.getEstimatedCost()).toBe(0)
+      expect(getLastAiData(log).estimatedCost).toBe(0)
+    })
+
+    it('clears previously emitted estimatedCost when later usage is unpriced or unattributed', async () => {
+      const log = createMockLogger()
+      const ai = createAILogger(log, {
+        cost: { 'claude-sonnet-4.6': { input: 3, output: 15 } },
+      })
+      const priced = createMockModel({ modelId: 'claude-sonnet-4.6' })
+      const unpriced = createMockModel({ modelId: 'unknown-model' })
+      const wrappedPriced = ai.wrap(priced)
+      const wrappedUnpriced = ai.wrap(unpriced)
+
+      vi.mocked(priced.doGenerate).mockResolvedValue(asGenerateResult({
+        content: [],
+        finishReason: createFinishReason(),
+        usage: createMockUsage({ inputTotal: 1_000_000, outputTotal: 0 }),
+        response: { modelId: 'claude-sonnet-4.6' },
+      }))
+      vi.mocked(unpriced.doGenerate).mockResolvedValue(asGenerateResult({
+        content: [],
+        finishReason: createFinishReason(),
+        usage: createMockUsage({ inputTotal: 500, outputTotal: 100 }),
+        response: { modelId: 'unknown-model' },
+      }))
+
+      await wrappedPriced.doGenerate(createMockCallOptions())
+      expect((log.merged.ai as Record<string, unknown>).estimatedCost).toBe(3)
+
+      await wrappedUnpriced.doGenerate(createMockCallOptions())
+      expect(ai.getEstimatedCost()).toBeUndefined()
+      expect((log.merged.ai as Record<string, unknown>).estimatedCost).toBeUndefined()
+      expect('estimatedCost' in (log.merged.ai as Record<string, unknown>)).toBe(false)
+    })
+
     it('omits estimatedCost when model not in pricing map', async () => {
       const log = createMockLogger()
       const ai = createAILogger(log, {

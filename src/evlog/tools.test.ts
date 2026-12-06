@@ -175,6 +175,57 @@ describe('createAILogger', () => {
       expect(aiData.toolCalls).toEqual(['searchWeb'])
     })
 
+    it('captures completed tool-call stream parts with and without toolInputs', async () => {
+      for (const toolInputs of [false, true]) {
+        const log = createMockLogger()
+        const ai = createAILogger(log, { toolInputs })
+        const model = createMockModel()
+        const wrappedModel = ai.wrap(model)
+
+        const chunks: LanguageModelV4StreamPart[] = [
+          { type: 'tool-call', toolCallId: 'tc1', toolName: 'searchWeb', input: '{"query":"direct"}' },
+          { type: 'finish', finishReason: createFinishReason('tool-calls'), usage: createMockUsage() },
+        ]
+
+        vi.mocked(model.doStream).mockResolvedValue({
+          stream: makeReadableStream(chunks),
+        })
+
+        const result = await wrappedModel.doStream(createMockCallOptions())
+        await consumeStream(result.stream)
+
+        const aiData = getLastAiData(log)
+        expect(aiData.toolCalls).toEqual(
+          toolInputs ? [{ name: 'searchWeb', input: { query: 'direct' } }] : ['searchWeb'],
+        )
+      }
+    })
+
+    it('does not double-count when a stream emits both tool-input-* and tool-call for the same id', async () => {
+      const log = createMockLogger()
+      const ai = createAILogger(log, { toolInputs: true })
+      const model = createMockModel()
+      const wrappedModel = ai.wrap(model)
+
+      const chunks: LanguageModelV4StreamPart[] = [
+        { type: 'tool-input-start', id: 'tc1', toolName: 'searchWeb' },
+        { type: 'tool-input-delta', id: 'tc1', delta: '{"query":"hello"}' },
+        { type: 'tool-input-end', id: 'tc1' },
+        { type: 'tool-call', toolCallId: 'tc1', toolName: 'searchWeb', input: '{"query":"hello"}' },
+        { type: 'finish', finishReason: createFinishReason('tool-calls'), usage: createMockUsage() },
+      ]
+
+      vi.mocked(model.doStream).mockResolvedValue({
+        stream: makeReadableStream(chunks),
+      })
+
+      const result = await wrappedModel.doStream(createMockCallOptions())
+      await consumeStream(result.stream)
+
+      const aiData = getLastAiData(log)
+      expect(aiData.toolCalls).toEqual([{ name: 'searchWeb', input: { query: 'hello' } }])
+    })
+
     it('handles object-type tool inputs from doGenerate', async () => {
       const log = createMockLogger()
       const ai = createAILogger(log, { toolInputs: true })
@@ -229,6 +280,25 @@ describe('createAILogger', () => {
         usage: createMockUsage(),
         response: { modelId: 'claude-sonnet-4.6' },
       }))
+
+      await wrappedModel.doGenerate(createMockCallOptions())
+
+      const inputs = getLastAiData(log).toolCalls as Array<{ name: string, input: unknown }>
+      expect(inputs[0].input).toBe('…')
+    })
+
+    it('clamps negative maxLength to zero instead of keeping trailing content', async () => {
+      const log = createMockLogger()
+      const ai = createAILogger(log, { toolInputs: { maxLength: -5 } })
+      const model = createMockModel()
+      const wrappedModel = ai.wrap(model)
+
+      vi.mocked(model.doGenerate).mockResolvedValue({
+        content: [{ type: 'tool-call', toolCallId: 'tc1', toolName: 'run', input: '{"secret":"value"}' }],
+        finishReason: createFinishReason('tool-calls'),
+        usage: createMockUsage(),
+        response: { modelId: 'claude-sonnet-4.6' },
+      })
 
       await wrappedModel.doGenerate(createMockCallOptions())
 

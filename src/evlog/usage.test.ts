@@ -321,6 +321,7 @@ describe('createAILogger', () => {
     })
 
     it('omits tokensPerSecond when stream finishes instantly', async () => {
+      vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
       const log = createMockLogger()
       const ai = createAILogger(log)
       const model = createMockModel()
@@ -341,9 +342,8 @@ describe('createAILogger', () => {
       await consumeStream(result.stream)
 
       const aiData = log.setCalls[log.setCalls.length - 1].ai as Record<string, unknown>
-      if (aiData.msToFinish === 0) {
-        expect(aiData.tokensPerSecond).toBeUndefined()
-      }
+      expect(aiData.msToFinish).toBe(0)
+      expect(aiData.tokensPerSecond).toBeUndefined()
     })
   })
 

@@ -2,11 +2,12 @@
 // biome-ignore-all assist: official evlog test port — keep upstream structure
 // biome-ignore-all format: official evlog test port — keep upstream structure
 
-import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4FinishReason, LanguageModelV4StreamPart } from '@ai-sdk/provider'
+import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4StreamPart } from '@ai-sdk/provider'
 import type { RequestLogger } from 'evlog'
 import { vi } from 'vitest'
 import type { EvlogTelemetry } from '../evlog'
 import { defined } from './defined'
+import { consumeStream, createFinishReason, createLanguageModelUsage } from './language-model'
 import { mergeWideEventFields } from './merge-wide-event-fields'
 
 interface MockLogger extends RequestLogger {
@@ -35,7 +36,7 @@ function createMockLogger(): MockLogger {
     warn: vi.fn(),
     setLevel: vi.fn(),
     emit: vi.fn(() => null),
-    getContext: vi.fn(() => ({})),
+    getContext: vi.fn(() => ({ ...merged })),
   }
 }
 
@@ -46,19 +47,7 @@ function createMockUsage(overrides?: Partial<{
   cacheWrite: number
   reasoning: number
 }>) {
-  return {
-    inputTokens: {
-      total: overrides?.inputTotal ?? 100,
-      noCache: undefined,
-      cacheRead: overrides?.cacheRead ?? undefined,
-      cacheWrite: overrides?.cacheWrite ?? undefined,
-    },
-    outputTokens: {
-      total: overrides?.outputTotal ?? 50,
-      text: undefined,
-      reasoning: overrides?.reasoning ?? undefined,
-    },
-  }
+  return createLanguageModelUsage(overrides)
 }
 
 type GenerateResult = Awaited<ReturnType<LanguageModelV4['doGenerate']>>
@@ -210,10 +199,6 @@ function createMockModel(overrides?: Partial<{ provider: string, modelId: string
   } as MockLanguageModel
 }
 
-function createFinishReason(unified: LanguageModelV4FinishReason['unified'] = 'stop'): LanguageModelV4FinishReason {
-  return { unified, raw: undefined }
-}
-
 function makeReadableStream(chunks: LanguageModelV4StreamPart[]): ReadableStream<LanguageModelV4StreamPart> {
   return new ReadableStream({
     start(controller) {
@@ -223,17 +208,6 @@ function makeReadableStream(chunks: LanguageModelV4StreamPart[]): ReadableStream
       controller.close()
     },
   })
-}
-
-async function consumeStream(stream: ReadableStream<LanguageModelV4StreamPart>): Promise<LanguageModelV4StreamPart[]> {
-  const reader = stream.getReader()
-  const result: LanguageModelV4StreamPart[] = []
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    result.push(value)
-  }
-  return result
 }
 
 export {

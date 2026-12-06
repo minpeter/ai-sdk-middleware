@@ -10,8 +10,7 @@ import {
   buildMetadata,
   computeEstimatedCost,
   createAccumulatorState,
-  flushState,
-  recordCostUsage,
+  recordEmbedding,
 } from './state'
 import type { AILogger, AILoggerOptions, AIMetadataListener } from './types'
 
@@ -36,28 +35,12 @@ export function createAILogger(log: RequestLogger, options?: AILoggerOptions): A
     },
 
     captureEmbed: result => {
-      state.calls++
-      state.usage.inputTokens += result.usage.tokens
-      recordCostUsage(state, result.model, result.usage.tokens, 0)
-      state.embedding = {
-        tokens: (state.embedding?.tokens ?? 0) + result.usage.tokens,
-        ...(result.model !== undefined
-          ? { model: result.model }
-          : state.embedding?.model
-            ? { model: state.embedding.model }
-            : {}),
-        ...(result.dimensions !== undefined
-          ? { dimensions: result.dimensions }
-          : state.embedding?.dimensions
-            ? { dimensions: state.embedding.dimensions }
-            : {}),
-        ...(result.count !== undefined
-          ? { count: (state.embedding?.count ?? 0) + result.count }
-          : state.embedding?.count
-            ? { count: state.embedding.count }
-            : {}),
-      }
-      flushState(log, state)
+      recordEmbedding(log, state, {
+        tokens: result.usage.tokens,
+        model: result.model,
+        dimensions: result.dimensions,
+        count: result.count,
+      })
     },
 
     getMetadata: () => buildMetadata(state),

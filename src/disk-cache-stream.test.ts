@@ -149,6 +149,114 @@ describe("createDiskCacheMiddleware", () => {
       expect(callCount).toBe(1);
     });
 
+    it("should ignore cached stream payloads with invalid parts or missing terminal finish", async () => {
+      const invalidPayloads = [
+        { type: "stream", parts: [] },
+        {
+          type: "stream",
+          parts: [{ type: "text-delta", id: "t1", delta: "incomplete" }],
+        },
+        {
+          type: "stream",
+          parts: [
+            { type: "text-delta", id: "t1" },
+            {
+              type: "finish",
+              finishReason: createFinishReason("stop"),
+              usage: createUsage(),
+            },
+          ],
+        },
+        {
+          type: "stream",
+          parts: [
+            { type: "stream-start", warnings: "not-an-array" },
+            {
+              type: "finish",
+              finishReason: createFinishReason("stop"),
+              usage: createUsage(),
+            },
+          ],
+        },
+        {
+          type: "stream",
+          parts: [{ type: "finish", finishReason: {}, usage: createUsage() }],
+        },
+        {
+          type: "stream",
+          parts: [
+            {
+              type: "finish",
+              finishReason: createFinishReason("error"),
+              usage: createUsage(),
+            },
+          ],
+        },
+        {
+          type: "stream",
+          parts: [
+            {
+              type: "finish",
+              finishReason: createFinishReason("stop"),
+              usage: createUsage(),
+            },
+            { type: "text-delta", id: "t1", delta: "trailing" },
+          ],
+        },
+      ];
+
+      for (const [index, payload] of invalidPayloads.entries()) {
+        const rawCacheKey = `invalid-stream-detail-${index}`;
+        const cacheKey = createHash("sha256").update(rawCacheKey).digest("hex");
+        const cacheSubDir = join(resolve(TEST_CACHE_DIR), cacheKey.slice(0, 2));
+        mkdirSync(cacheSubDir, { recursive: true });
+        writeFileSync(
+          join(cacheSubDir, `${cacheKey}.json`),
+          JSON.stringify(payload)
+        );
+
+        const middleware = createDiskCacheMiddleware({
+          cacheDir: TEST_CACHE_DIR,
+          generateKey: () => rawCacheKey,
+        });
+        let callCount = 0;
+        const doStream = () => {
+          callCount++;
+          return Promise.resolve({
+            stream: new ReadableStream<LanguageModelV4StreamPart>({
+              start(controller) {
+                controller.enqueue({
+                  type: "stream-start",
+                  warnings: [],
+                });
+                controller.enqueue({
+                  type: "finish",
+                  finishReason: createFinishReason("stop"),
+                  usage: createUsage(),
+                });
+                controller.close();
+              },
+            }),
+          });
+        };
+        const wrapStream = middleware.wrapStream;
+        expect(wrapStream).toBeDefined();
+        if (!wrapStream) {
+          return;
+        }
+
+        const result = await wrapStream({
+          doStream,
+          params: createMockParams(`invalid-stream-${index}`),
+          model: createMockModel("test"),
+        } as never);
+        const parts = await collectStream(result.stream);
+
+        expect(callCount).toBe(1);
+        expect(parts.at(-1)?.type).toBe("finish");
+      }
+    });
+
     it("should bypass stream caching when key serialization fails", async () => {
       const middleware = createDiskCacheMiddleware({
         cacheDir: TEST_CACHE_DIR,
