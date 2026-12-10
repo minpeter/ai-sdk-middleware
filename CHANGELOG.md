@@ -1,5 +1,11 @@
 # @ai-sdk-tool/middleware
 
+## 0.1.2
+
+### Patch Changes
+
+- 4ef28dd: Harden middleware streaming, disk-cache validation, reasoning extraction, evlog accounting, and metadata isolation while expanding edge-case coverage.
+
 ## 0.1.1
 
 ### Patch Changes
